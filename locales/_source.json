@@ -2386,5 +2386,11 @@
   "key": "Not in use",
   "tr": "Not in use",
   "en": "Not in use"
+ },
+ {
+  "id": "a6b0af1d",
+  "key": "Copy command line",
+  "tr": "Copy command line",
+  "en": "Copy command line"
  }
 ]
