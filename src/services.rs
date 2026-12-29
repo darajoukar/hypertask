@@ -119,6 +119,17 @@ impl ServiceTable {
         self.rows = rows;
     }
 
+    fn reveal(&mut self, name: &str) -> Option<usize> {
+        // The list can refresh while the palette is open. Only a live result may replace the search and selection.
+        if !self.all.iter().any(|s| s.name == name) {
+            return None;
+        }
+        self.filter.clear();
+        self.selected = Some(name.to_string());
+        self.rebuild();
+        self.rows.iter().position(|s| s.name == name)
+    }
+
     fn selected_service(&self) -> Option<&Service> {
         let name = self.selected.as_ref()?;
         self.rows.iter().find(|s| &s.name == name)
@@ -274,6 +285,8 @@ impl ServicesView {
                 TableEvent::RightClickedRow(Some(ix)) => table.update(cx, |t, cx| {
                     if t.selected_row() != Some(*ix) {
                         t.set_selected_row(*ix, cx);
+                        // Selecting clears the row the menu needs when it opens, just as on the Processes page.
+                        t.set_right_clicked_row(Some(*ix), cx);
                     }
                 }),
                 TableEvent::ClearSelection => table.update(cx, |t, _| t.delegate_mut().selected = None),
@@ -405,19 +418,17 @@ impl ServicesView {
     /// The command palette chose a service: it is selected in the list, with the search cleared. False when it is
     /// no longer there.
     pub fn reveal(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        let name = name.to_string();
-        self.update_table(cx, |d| {
-            d.filter.clear();
-            d.selected = Some(name);
-        });
         let found = self.table.update(cx, |t, cx| {
-            let at = t.delegate().selected.as_ref().and_then(|n| t.delegate().rows.iter().position(|s| &s.name == n));
-            if let Some(ix) = at {
-                t.scroll_to_row(ix, cx);
-            }
-            at.is_some()
+            let Some(ix) = t.delegate_mut().reveal(name) else { return false };
+            sync_selection(t, cx);
+            t.scroll_to_row(ix, cx);
+            cx.notify();
+            true
         });
+        if found {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+        }
         self.focus_table(window, cx);
         found
     }
@@ -771,6 +782,23 @@ mod tests {
         t.filter = "print".into();
         t.rebuild();
         assert_eq!(t.rows.len(), 1);
+    }
+
+    #[test]
+    fn a_stale_palette_result_keeps_the_service_search_and_selection() {
+        let mut t = table();
+        t.filter = "print".into();
+        t.selected = Some("Spooler".into());
+        t.rebuild();
+        assert_eq!(t.reveal("Removed"), None);
+        assert_eq!(t.filter, "print");
+        assert_eq!(t.selected_service().unwrap().name, "Spooler");
+        assert_eq!(t.rows.len(), 1);
+
+        assert_eq!(t.reveal("EventLog"), Some(0));
+        assert!(t.filter.is_empty());
+        assert_eq!(t.selected_service().unwrap().name, "EventLog");
+        assert_eq!(t.rows.len(), 3);
     }
 
     #[test]

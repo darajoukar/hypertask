@@ -88,7 +88,11 @@ fn fetch(mut call: impl FnMut(*mut core::ffi::c_void, &mut u32) -> u32) -> Resul
         let r = call(if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr().cast() }, &mut size);
         match r {
             0 => return Ok(buf),
-            ERROR_INSUFFICIENT_BUFFER => buf = vec![0u64; (size as usize).div_ceil(8) + 64],
+            ERROR_INSUFFICIENT_BUFFER => {
+                // Windows needs the extra room in the byte count too, or even one new row forces another retry.
+                size = size.saturating_add(512);
+                buf = vec![0u64; (size as usize).div_ceil(8)];
+            }
             e => return Err(windows::core::Error::from(windows::Win32::Foundation::WIN32_ERROR(e).to_hresult()).message()),
         }
     }
@@ -190,6 +194,39 @@ pub fn read() -> Result<Vec<Connection>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_growing_table_can_use_the_spare_room_on_the_next_read() {
+        let mut needed = 4;
+        let buf = fetch(|_, size| {
+            // One more connection between each size check and read.
+            needed += size_of::<MIB_TCPROW_OWNER_PID>() as u32;
+            if *size < needed {
+                *size = needed;
+                ERROR_INSUFFICIENT_BUFFER
+            } else {
+                0
+            }
+        }).unwrap();
+        assert_eq!(needed, 4 + 2 * size_of::<MIB_TCPROW_OWNER_PID>() as u32);
+        assert!(buf.len() * 8 >= needed as usize);
+    }
+
+    #[test]
+    fn a_larger_burst_can_still_ask_for_a_bigger_buffer() {
+        let mut sizes = [28, 2048, 2072].into_iter();
+        let buf = fetch(|_, size| {
+            let needed = sizes.next().unwrap();
+            if *size < needed {
+                *size = needed;
+                ERROR_INSUFFICIENT_BUFFER
+            } else {
+                0
+            }
+        }).unwrap();
+        assert!(buf.len() * 8 >= 2072);
+        assert_eq!(sizes.next(), None);
+    }
 
     #[test]
     fn a_port_is_read_from_network_byte_order() {

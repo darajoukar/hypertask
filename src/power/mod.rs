@@ -227,6 +227,19 @@ pub fn gpu_estimate(dedicated: u64, load_percent: f32) -> f32 {
     blend((10.0, top), load_percent)
 }
 
+fn card_estimate(g: &crate::win::hwinfo::Gpu, devices: &crate::win::pdh::DeviceLoad, only_card: bool) -> f32 {
+    // On a hybrid laptop the busiest engine can belong to the integrated GPU, already counted with the CPU.
+    let load = if only_card && devices.gpu_by_adapter.is_empty() {
+        devices.gpu.unwrap_or(0.0)
+    } else {
+        devices.gpu_by_adapter.iter()
+            .filter(|(adapter, _)| crate::gpumem::is_adapter(&g.luid, adapter))
+            .map(|(_, load)| *load)
+            .fold(0.0, f32::max)
+    };
+    gpu_estimate(g.dedicated, load)
+}
+
 /// An integrated graphics adapter (it lives inside the processor and its power is in the processor's figure): one
 /// with little memory of its own.
 pub fn is_integrated(dedicated: u64) -> bool {
@@ -296,7 +309,7 @@ pub fn estimate(snap: &Snapshot, hw: Option<&Hardware>, usb: Option<&crate::win:
                     how: text::how_integrated().into(),
                 });
             } else {
-                let w = gpu_estimate(g.dedicated, snap.devices.gpu.unwrap_or(0.0));
+                let w = card_estimate(g, &snap.devices, h.gpus.len() == 1);
                 parts.push(Part { group: Group::Gpu, name: g.name.clone(), watts: w, source: Source::Estimated, how: text::how_gpu_estimate().into() });
             }
         }
@@ -458,6 +471,22 @@ mod tests {
         assert!(gpu_estimate(16 << 30, 100.0) > gpu_estimate(8 << 30, 100.0));
         assert!(gpu_estimate(8 << 30, 50.0) > gpu_estimate(8 << 30, 0.0));
         assert!(is_integrated(128 << 20) && !is_integrated(8 << 30));
+    }
+
+    #[test]
+    fn a_busy_integrated_gpu_does_not_raise_an_idle_cards_power_estimate() {
+        let card = crate::win::hwinfo::Gpu { dedicated: 8 << 30, luid: "luid_0x0_0xab".into(), ..Default::default() };
+        let mut d = crate::win::pdh::DeviceLoad { gpu: Some(100.), ..Default::default() };
+        d.gpu_by_adapter.insert("luid_0x0_0x1_phys_0".into(), 100.);
+        d.gpu_by_adapter.insert("luid_0x0_0xAB_phys_0".into(), 0.);
+        assert_eq!(card_estimate(&card, &d, false), 10.);
+        d.gpu_by_adapter.insert("luid_0x0_0xAB_phys_1".into(), 50.);
+        assert_eq!(card_estimate(&card, &d, false), 80.);
+        d.gpu_by_adapter.clear();
+        assert_eq!(card_estimate(&card, &d, false), 10.);
+        assert_eq!(card_estimate(&card, &d, true), 150.);
+        d.gpu = None;
+        assert_eq!(card_estimate(&card, &d, true), 10.);
     }
 
     #[test]

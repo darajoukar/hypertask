@@ -4,8 +4,11 @@
 //! other button. The list is read on a thread of its own when the tab opens and after each change.
 
 use std::cmp::Ordering;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use futures::future::{Either, select};
 use rf_startup::model::{Presence, Source, SourceKind, StartupEntry};
 
@@ -18,6 +21,7 @@ use gpui_kit::component::{Disableable as _, Icon, IconName, Selectable as _, Siz
 use gpui_kit::*;
 
 use crate::empty::{self, Body, Facts};
+use crate::icons::{GENERIC_EXE, IconCache};
 use crate::keys::{self, Back, Layers, Step};
 use crate::look::Look;
 use crate::look::palette::Palette;
@@ -99,6 +103,19 @@ impl Where {
 pub struct Row {
     pub entry: StartupEntry,
     pub publisher: String,
+    icon_path: Arc<PathBuf>,
+}
+
+impl Row {
+    fn new(entry: StartupEntry, publisher: String) -> Self {
+        // The resolved program also covers shortcuts, without passing a command line to the shell (64).
+        let icon_path = if entry.program.is_empty() || entry.presence == Presence::Missing {
+            GENERIC_EXE.clone()
+        } else {
+            Arc::new(PathBuf::from(&entry.program))
+        };
+        Self { entry, publisher, icon_path }
+    }
 }
 
 /// The key a row is selected by: the same entry after a refresh is the same row.
@@ -145,6 +162,7 @@ fn location_text(source: Source) -> &'static str {
 pub struct StartupTable {
     all: Vec<Row>,
     rows: Vec<Row>,
+    icons: Option<IconCache>,
     filter: String,
     place: Where,
     sort: (Key, bool),
@@ -244,7 +262,14 @@ impl TableDelegate for StartupTable {
         let p = &self.palette;
         let e = &r.entry;
         let (value, color) = match COLUMNS[col_ix].3 {
-            Key::Name => (e.name.clone(), p.text),
+            Key::Name => {
+                let image = self.icons.as_mut().and_then(|icons| icons.get(&r.icon_path));
+                let picture = match image {
+                    Some(image) => img(image).size_4().flex_none().into_any_element(),
+                    None => Icon::new(IconName::Info).path("icons/app-window.svg").size_4().text_color(p.text_tertiary).flex_none().into_any_element(),
+                };
+                return h_flex().gap_1p5().overflow_hidden().child(picture).child(div().truncate().text_color(p.text).child(e.name.clone()));
+            }
             Key::Publisher => (r.publisher.clone(), p.text_secondary),
             Key::Location => (location_text(e.source).to_string(), p.text_secondary),
             // a switched-off entry is muted, so the ones that start stand out
@@ -278,14 +303,33 @@ impl TableDelegate for StartupTable {
     }
 }
 
+#[derive(Default)]
+enum Refresh {
+    #[default]
+    Idle,
+    Reading,
+    Queued,
+}
+
+impl Refresh {
+    fn request(&mut self) -> bool {
+        let idle = matches!(self, Self::Idle);
+        *self = if idle { Self::Reading } else { Self::Queued };
+        idle
+    }
+
+    fn finish(&mut self) -> bool {
+        matches!(std::mem::take(self), Self::Queued)
+    }
+}
+
 pub struct StartupView {
     table: Entity<TableState<StartupTable>>,
     search: Entity<InputState>,
     focus: FocusHandle,
     shown: bool,
     loaded: bool,
-    /// A read is on its way (one at a time: a hung call is never joined by a second).
-    reading: bool,
+    refresh: Refresh,
     error: Option<String>,
     waiting_since: Option<Instant>,
     check_armed: bool,
@@ -302,6 +346,7 @@ impl StartupView {
                 StartupTable {
                     all: Vec::new(),
                     rows: Vec::new(),
+                    icons: None,
                     filter: String::new(),
                     place: Where::All,
                     sort: (Key::Name, false),
@@ -330,6 +375,8 @@ impl StartupView {
                 TableEvent::RightClickedRow(Some(ix)) => table.update(cx, |t, cx| {
                     if t.selected_row() != Some(*ix) {
                         t.set_selected_row(*ix, cx);
+                        // Selecting clears the row the menu needs when it opens, just as on the Processes page.
+                        t.set_right_clicked_row(Some(*ix), cx);
                     }
                 }),
                 TableEvent::ClearSelection => table.update(cx, |t, _| t.delegate_mut().selected = None),
@@ -342,7 +389,7 @@ impl StartupView {
             focus: cx.focus_handle(),
             shown: false,
             loaded: false,
-            reading: false,
+            refresh: Refresh::default(),
             error: None,
             waiting_since: None,
             check_armed: false,
@@ -356,12 +403,35 @@ impl StartupView {
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.shown = shown;
         if shown {
+            if self.table.read(cx).delegate().icons.is_none() {
+                self.start_icons(cx);
+            }
             if !self.loaded && self.waiting_since.is_none() {
                 self.waiting_since = Some(Instant::now());
             }
             self.reload(cx);
         }
         cx.notify();
+    }
+
+    // Start the worker only when this page is used. A late icon belongs to its program even after a sort or refresh.
+    fn start_icons(&mut self, cx: &mut Context<Self>) {
+        let (icons, mut results) = IconCache::new();
+        self.table.update(cx, |t, _| t.delegate_mut().icons = Some(icons));
+        let table = self.table.downgrade();
+        cx.spawn(async move |_, cx| {
+            while let Some((path, image)) = results.next().await {
+                if table.update(cx, |t, cx| {
+                    if let Some(icons) = &mut t.delegate_mut().icons {
+                        icons.insert(path, image);
+                        cx.notify();
+                    }
+                }).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn set_motion(&mut self, on: bool) {
@@ -376,18 +446,17 @@ impl StartupView {
         });
     }
 
-    /// Reads the list on a thread of its own. A second ask while one is on its way does nothing.
+    /// An entry can change while the worker looks up publishers. Queue one fresh read instead of running two.
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.reading {
+        if !self.refresh.request() {
             return;
         }
-        self.reading = true;
         let job = Box::pin(crate::blocking::run("hypertask-startup", || {
             crate::win::startup::list()
                 .into_iter()
                 .map(|entry| {
                     let publisher = crate::win::startup::publisher(&entry.program);
-                    Row { entry, publisher }
+                    Row::new(entry, publisher)
                 })
                 .collect::<Vec<_>>()
         }));
@@ -403,7 +472,13 @@ impl StartupView {
                 }
             };
             let _ = this.update(cx, |this, cx| {
-                this.reading = false;
+                if this.refresh.finish() {
+                    // The result predates a refresh request. Opening a hidden tab will read it again anyway.
+                    if this.shown {
+                        this.reload(cx);
+                    }
+                    return;
+                }
                 match answer {
                     Some(rows) => {
                         this.loaded = true;
@@ -647,8 +722,8 @@ mod tests {
     use rf_startup::model::{Approval, Presence, Running, ShortcutState, StartupEntry};
 
     fn row(source: Source, name: &str, publisher: &str, approval: Approval) -> Row {
-        Row {
-            entry: StartupEntry {
+        Row::new(
+            StartupEntry {
                 source,
                 ordinal: 1,
                 name: name.into(),
@@ -666,8 +741,8 @@ mod tests {
                 presence: Presence::Found,
                 running: Running::NotChecked,
             },
-            publisher: publisher.into(),
-        }
+            publisher.into(),
+        )
     }
 
     fn table() -> StartupTable {
@@ -678,12 +753,50 @@ mod tests {
                 row(Source::StartupFolderUser, "Notes", "Acme", Approval::NoRecord),
             ],
             rows: Vec::new(),
+            icons: None,
             filter: String::new(),
             place: Where::All,
             sort: (Key::Name, false),
             selected: None,
             palette: Palette::dark(None),
         }
+    }
+
+    #[test]
+    fn changes_during_a_startup_read_get_one_fresh_list() {
+        let mut refresh = super::Refresh::default();
+        assert!(refresh.request()); // opening the tab
+        assert!(!refresh.request()); // a change finished while publishers were being read
+        assert!(!refresh.request()); // another change must not start a parallel reader
+        assert!(refresh.finish(), "the pending change needs a fresh list");
+        assert!(refresh.request());
+        assert!(!refresh.finish(), "one extra read covers both changes");
+        assert!(refresh.request()); // a later visit reads normally
+    }
+
+    #[test]
+    fn startup_icons_follow_the_program_through_a_sort_and_filter() {
+        let mut t = table();
+        let mut shortcut = t.all[2].entry.clone();
+        shortcut.program = r"C:\Program Files\Notes\notes.exe".into();
+        shortcut.command = format!(r#""{}" --start"#, shortcut.program);
+        t.all[2] = Row::new(shortcut, "Acme".into());
+        t.sort = (Key::Name, true);
+        t.rebuild();
+        assert_eq!(t.rows[1].icon_path.to_str(), Some(r"C:\Program Files\Notes\notes.exe"));
+        t.filter = "acme".into();
+        t.rebuild();
+        assert_eq!(t.rows[0].icon_path, t.all[2].icon_path);
+    }
+
+    #[test]
+    fn missing_and_unresolved_startup_programs_use_the_generic_icon() {
+        let item = row(Source::RunUser, "Example", "", Approval::NoRecord);
+        assert_eq!(item.icon_path, *super::GENERIC_EXE);
+        let mut entry = item.entry;
+        entry.program = r"C:\gone.exe".into();
+        entry.presence = Presence::Missing;
+        assert_eq!(Row::new(entry, String::new()).icon_path, *super::GENERIC_EXE);
     }
 
     #[test]

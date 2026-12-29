@@ -158,8 +158,20 @@ fn read_link(path: &Path) -> anyhow::Result<(PathBuf, u16)> {
     }
 }
 
+/// The add-on's current folder moves with updates (42). Use it only when it leads to this copy.
+fn stable_target(exe: &Path, local: &Path) -> Option<PathBuf> {
+    let addon = local.join(r"rustyfiles-addons\hypertask");
+    if !is_ours(exe) || !exe.parent()?.parent()?.as_os_str().eq_ignore_ascii_case(addon.as_os_str()) {
+        return None;
+    }
+    let current = addon.join(r"current\hypertask.exe");
+    (current.canonicalize().ok()? == exe.canonicalize().ok()?).then_some(current)
+}
+
 /// Writes the shortcut to `exe` with `key`, replacing one there, and tells Explorer so it picks the key up.
 fn write_link(path: &Path, exe: &Path, key: Hotkey) -> anyhow::Result<()> {
+    let stable = std::env::var_os("LOCALAPPDATA").and_then(|local| stable_target(exe, Path::new(&local)));
+    let exe = stable.as_deref().unwrap_or(exe);
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(PCWSTR(wide(exe).as_ptr()))?;
@@ -282,6 +294,31 @@ mod tests {
     fn labels_read_as_windows_writes_them() {
         assert_eq!(Hotkey { shift: false, vk: b'T' }.label(), "Ctrl+Alt+T");
         assert_eq!(Hotkey { shift: true, vk: VK_F1 + 4 }.label(), "Ctrl+Alt+Shift+F5");
+    }
+
+    #[test]
+    fn a_shortcut_follows_only_the_current_installation() {
+        use std::fs;
+        let local = std::env::temp_dir().join(format!("hypertask-shortcut-{}", std::process::id()));
+        fs::create_dir(&local).unwrap();
+        let addon = local.join(r"rustyfiles-addons\hypertask");
+        let exe = addon.join(r"0.3.2\hypertask.exe");
+        let other = addon.join(r"0.3.1\hypertask.exe");
+        for path in [&exe, &other] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"test").unwrap();
+        }
+        assert_eq!(stable_target(&exe, &local), None);
+        let junction = std::process::Command::new("cmd")
+            .current_dir(&addon)
+            .args(["/d", "/c", "mklink", "/J", "current", "0.3.2"])
+            .output().unwrap();
+        assert!(junction.status.success());
+        assert_eq!(stable_target(&exe, &local), Some(addon.join(r"current\hypertask.exe")));
+        assert_eq!(stable_target(&other, &local), None);
+        assert_eq!(stable_target(&exe, &local.join("portable")), None);
+        fs::remove_dir(addon.join("current")).unwrap();
+        fs::remove_dir_all(local).unwrap();
     }
 
     #[test]

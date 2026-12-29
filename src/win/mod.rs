@@ -20,4 +20,5 @@ pub mod sensors;
 pub mod single;
 pub mod startup;
 pub mod sysproc;
+pub mod tray;
 pub mod usb;

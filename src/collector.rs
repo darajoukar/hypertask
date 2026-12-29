@@ -17,7 +17,7 @@ use crate::win::{appinfo, netetw, pdh, sysproc};
 
 /// The pace while the window is on screen: a snapshot a second.
 pub const INTERVAL: Duration = Duration::from_secs(1);
-/// The pace while the window is hidden but something still needs the numbers (history, rules, the tray icon).
+/// The pace for window features that still need the full snapshot while minimized.
 const HIDDEN_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a collector that is not collecting looks again whether the window came back, so it is never a second
 /// late by more than this. The look is one cheap `EnumWindows` pass.
@@ -39,7 +39,7 @@ pub fn asleep() -> bool {
 pub enum Tier {
     /// The window is on screen: every second.
     Visible,
-    /// Hidden (minimized or closed to the tray), but a feature wants the numbers: every 5 seconds.
+    /// The window is minimized, but a feature wants the full snapshot: every 5 seconds.
     Hidden,
     /// Hidden and nothing wants the numbers: no collection at all, only a look for the window.
     Sleep,
@@ -119,9 +119,10 @@ pub fn spawn() -> mpsc::Receiver<Arc<Snapshot>> {
     thread::Builder::new()
         .name("hypertask-collector".into())
         .spawn(move || {
-            let mut state = Collector::new(rules_rx);
+            let mut state = Collector::new(rules_rx.clone(), start_network(&tx));
             let mut pacer = Pacer::new(Instant::now());
-            loop {
+            // A sleeping collector never tries to send. It must still leave when its window closes (48).
+            while !tx.is_closed() {
                 let started = Instant::now();
                 let step = pacer.step(appinfo::own_window_shown(), state.background_need, started);
                 ASLEEP.store(matches!(step, Step::Wait(_)) && pacer.slept, Ordering::Relaxed);
@@ -143,7 +144,7 @@ pub fn spawn() -> mpsc::Receiver<Arc<Snapshot>> {
                     Ok(_) => log::debug!("window shown again: counters primed"),
                     Err(_) => {
                         log::error!("collection pass panicked; starting over with a fresh state");
-                        state = Collector::new(crate::rules::channel());
+                        state = Collector::new(rules_rx.clone(), state.net);
                     }
                 }
                 pacer.collected(started);
@@ -151,6 +152,103 @@ pub fn spawn() -> mpsc::Receiver<Arc<Snapshot>> {
         })
         .expect("spawn collector thread");
     rx
+}
+
+// A quick close and reopen can overlap the previous window's startup. Only the current collector may
+// start the named trace, and a session that finished starting after the window closed must stop (48).
+fn start_network(tx: &mpsc::Sender<Arc<Snapshot>>) -> bool {
+    if !crate::win::shell::is_elevated() {
+        return false;
+    }
+    static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = START.lock().unwrap_or_else(|e| e.into_inner());
+    if tx.is_closed() {
+        return false;
+    }
+    if let Err(e) = netetw::start() {
+        log::warn!("per-process network traffic: {e}");
+        return false;
+    }
+    if tx.is_closed() {
+        netetw::stop();
+        return false;
+    }
+    true
+}
+
+/// With the window closed there is no process list, power log, per-app rule or trace to run (48).
+/// Keep the charts' one-second spacing. The first pass only primes the rate counters.
+pub fn record_history() -> mpsc::Receiver<Arc<Snapshot>> {
+    let (mut tx, rx) = mpsc::channel(1);
+    let worker = thread::Builder::new().name("hypertask-history".into()).spawn(move || {
+        let mut counters = pdh::Counters::history();
+        let mut previous = None;
+        let mut prime = true;
+        while !tx.is_closed() {
+            let started = Instant::now();
+            match catch_unwind(AssertUnwindSafe(|| usage(&mut previous, counters.as_mut()))) {
+                Ok(_) if prime => prime = false,
+                Ok((snap, _)) => {
+                    if let Err(e) = tx.try_send(Arc::new(snap)) && e.is_disconnected() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    log::error!("history pass panicked; priming the counters again");
+                    counters = pdh::Counters::history();
+                    previous = None;
+                    prime = true;
+                }
+            }
+            thread::sleep(INTERVAL.saturating_sub(started.elapsed()));
+        }
+    });
+    if let Err(e) = worker {
+        log::error!("starting the history collector failed: {e}");
+    }
+    rx
+}
+
+fn share(ticks: u64, machine: u64) -> f32 {
+    if machine == 0 {
+        0.0
+    } else {
+        (ticks as f64 / machine as f64 * 100.0).clamp(0.0, 100.0) as f32
+    }
+}
+
+/// The part of a snapshot the charts need, plus the CPU time the process table divides up (48).
+fn usage(previous: &mut Option<(u64, u64, u64)>, counters: Option<&mut pdh::Counters>) -> (Snapshot, u64) {
+    let started = Instant::now();
+    let system = sysproc::system_times();
+    let (mem_total, mem_avail) = sysproc::memory().unwrap_or_default();
+    let devices = counters.map(|c| c.sample()).unwrap_or_default();
+    // Kernel time includes idle time, so kernel + user is every core's wall time.
+    let (busy, machine) = match (*previous, system) {
+        (Some((pi, pk, pu)), Some((i, k, u))) => {
+            let machine = (k + u).saturating_sub(pk + pu);
+            (machine.saturating_sub(i.saturating_sub(pi)), machine)
+        }
+        _ => (0, 0),
+    };
+    *previous = system;
+    let sample = Snapshot {
+        taken: Instant::now(),
+        procs: Vec::new(),
+        threads: 0,
+        handles: 0,
+        net_per_process: false,
+        cpu_total: share(busy, machine),
+        mem_used: mem_total.saturating_sub(mem_avail),
+        mem_total,
+        devices,
+        mem_committed: None,
+        mem_cached: None,
+        uptime_secs: 0,
+        collect_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+        power: Default::default(),
+    };
+    (sample, machine)
 }
 
 struct Collector {
@@ -168,8 +266,7 @@ struct Collector {
     counters: Option<pdh::Counters>,
     /// The per-process network trace runs: only as administrator.
     net: bool,
-    /// Something (the history store, rules, the tray icon) wants numbers while the window is hidden. Nothing does
-    /// yet: a hidden window then stops the collection altogether.
+    /// No feature needs a full process snapshot while minimized. Closed-window history has its own worker (48).
     background_need: bool,
     /// Per-app rules from `rules.toml`, read once at start and replaced when the menu's save lands.
     rules: crate::rules::RuleBook,
@@ -182,7 +279,7 @@ struct Collector {
 }
 
 impl Collector {
-    fn new(rules_rx: crate::rules::RulesRx) -> Self {
+    fn new(rules_rx: crate::rules::RulesRx, net: bool) -> Self {
         Self {
             prev: HashMap::new(),
             paths: HashMap::new(),
@@ -192,10 +289,7 @@ impl Collector {
             last_refresh: None,
             buf: Vec::new(),
             counters: pdh::Counters::open(),
-            net: crate::win::shell::is_elevated()
-                && netetw::start()
-                    .map_err(|e| log::warn!("per-process network traffic: {e}"))
-                    .is_ok(),
+            net,
             background_need: false,
             rules: crate::rules::RuleBook::new(crate::rules::saved().unwrap_or_else(crate::rules::loaded)),
             rules_rx,
@@ -256,14 +350,12 @@ impl Collector {
                 Vec::new()
             }
         };
-        let system = sysproc::system_times();
-        let (mem_total, mem_avail) = sysproc::memory().unwrap_or_default();
-        let devices = self.counters.as_mut().map(|c| c.sample()).unwrap_or_default();
+        let (sample, machine) = usage(&mut self.prev_system, self.counters.as_mut());
         let power = self.meters.read();
         let commit = sysproc::commit_and_cache();
         let windows = appinfo::window_pids();
         let net = self.net.then(netetw::take);
-        log::debug!("{}", device_summary(&devices));
+        log::debug!("{}", device_summary(&sample.devices));
 
         // I/O counters are totals; turn the difference since the previous pass into a rate.
         let now = Instant::now();
@@ -272,24 +364,6 @@ impl Collector {
             .map(|t| now.duration_since(t).as_secs_f64())
             .filter(|s| *s > 0.05);
         self.last_refresh = Some(now);
-
-        // Kernel time includes idle time, so kernel + user is every core's wall time: a process's share of it is its
-        // share of the whole machine, which is what the CPU column shows.
-        let (busy, machine) = match (self.prev_system, system) {
-            (Some((pi, pk, pu)), Some((i, k, u))) => {
-                let machine = (k + u).saturating_sub(pk + pu);
-                (machine.saturating_sub(i.saturating_sub(pi)), machine)
-            }
-            _ => (0, 0),
-        };
-        self.prev_system = system;
-        let share = |ticks: u64| {
-            if machine == 0 {
-                0.0
-            } else {
-                (ticks as f64 / machine as f64 * 100.0).clamp(0.0, 100.0) as f32
-            }
-        };
 
         let mut prev = HashMap::with_capacity(raw.len());
         let mut threads = 0u32;
@@ -355,9 +429,9 @@ impl Collector {
                 start_time: r.create_time,
                 // The idle process's "CPU" is the unused share of the machine; as in Task Manager's Processes tab it
                 // is not shown as load (a red 95 % on it would read as a busy process).
-                cpu: if r.pid == 0 { 0.0 } else { share(cpu_ticks) },
+                cpu: if r.pid == 0 { 0.0 } else { share(cpu_ticks, machine) },
                 memory: r.private_ws,
-                gpu: devices.gpu_by_pid.get(&r.pid).copied().unwrap_or(0.0),
+                gpu: sample.devices.gpu_by_pid.get(&r.pid).copied().unwrap_or(0.0),
                 net_bps: net.as_ref().map(|m| match (m.get(&r.pid), secs) {
                     (Some((sent, received)), Some(s)) => ((sent + received) as f64 * 8.0 / s) as u64,
                     _ => 0,
@@ -395,15 +469,12 @@ impl Collector {
             threads,
             handles,
             net_per_process: self.net,
-            cpu_total: share(busy),
-            mem_used: mem_total.saturating_sub(mem_avail),
-            mem_total,
-            devices,
             mem_committed: commit.map(|(c, l, _)| (c, l)),
             mem_cached: commit.map(|(_, _, cache)| cache),
             uptime_secs: sysproc::uptime_secs(),
             collect_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
             power,
+            ..sample
         }
     }
 }
@@ -450,6 +521,24 @@ mod tests {
             now += Duration::from_millis(20);
         }
         (published, primed)
+    }
+
+    #[test]
+    fn a_closed_window_gets_chart_samples_without_process_or_power_data() {
+        let mut rx = record_history();
+        let mut history = crate::history::Histories::default();
+        for _ in 0..2 {
+            let sample = futures::executor::block_on(futures::StreamExt::next(&mut rx)).expect("history sample");
+            assert!((0.0..=100.0).contains(&sample.cpu_total));
+            assert!(sample.mem_total > 0 && sample.mem_used <= sample.mem_total);
+            assert!(sample.procs.is_empty() && !sample.net_per_process);
+            assert!(sample.devices.gpu_by_pid.is_empty());
+            assert_eq!(sample.devices.cpu_mhz, None);
+            assert_eq!(sample.power, Default::default());
+            history.push(&sample);
+        }
+        assert_eq!(history.cpu.iter().count(), 2);
+        assert_eq!(history.mem.iter().count(), 2);
     }
 
     #[test]
@@ -531,7 +620,7 @@ mod tests {
     #[test]
     #[ignore = "diagnostic: prints live data"]
     fn print_live_sample() {
-        let mut c = Collector::new(crate::rules::channel());
+        let mut c = Collector::new(crate::rules::channel(), false);
         c.collect();
         std::thread::sleep(Duration::from_millis(1500));
         let s = c.collect();

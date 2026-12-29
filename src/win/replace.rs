@@ -161,8 +161,8 @@ fn is_ours(value: &str, exe: &str) -> bool {
 }
 
 /// The `Debugger` value's target path, as Windows resolves it before starting the value: the quoted part when
-/// it starts with a quote (arguments after it are not quoted), otherwise the text up to the first `.exe` (an
-/// unquoted value carries its arguments after the path), with `%VAR%` expanded and `/` read as `\`. Only this
+/// it starts with a quote (arguments after it are not quoted), otherwise through the first `.exe` followed by
+/// a space, a tab or the end of the value, with `%VAR%` expanded and `/` read as `\`. Only this
 /// path is ever probed for existence, so a live other program's value must not survive here as a literal
 /// `%ProgramFiles%\...` or as `exe` plus arguments — either would read as missing and then as ours, and
 /// Restore would delete the other program's value.
@@ -171,11 +171,12 @@ fn target_path(value: &str) -> String {
     let raw = match v.strip_prefix('"') {
         Some(rest) => rest.split('"').next().unwrap_or(rest).trim(),
         None => {
-            let lower = v.to_ascii_lowercase();
-            match lower.find(".exe") {
-                Some(i) => &v[..i + ".exe".len()],
-                None => v,
-            }
+            // A folder like Tools.exe.backup can also contain ".exe". Cutting there would make a live target look deleted.
+            let end = v.to_ascii_lowercase().match_indices(".exe")
+                .map(|(i, ext)| i + ext.len())
+                .find(|&end| v[end..].starts_with([' ', '\t']))
+                .unwrap_or(v.len());
+            &v[..end]
         }
     };
     expand_env(raw).replace('/', "\\")
@@ -377,6 +378,22 @@ mod tests {
         // A quoted path keeps its arguments ignored, expanded or not.
         assert!(Path::new(&target_path(r#""%SystemRoot%\System32\notepad.exe" /e"#)).exists());
         assert!(!is_ours(r#""%SystemRoot%\System32\notepad.exe" /e"#, exe));
+    }
+
+    #[test]
+    fn an_exe_inside_a_folder_name_does_not_hide_a_live_replacement() {
+        let dir = std::env::temp_dir().join(format!("hypertask-path-{}.Exe.backup", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let tool = dir.join("viewer.EXE");
+        std::fs::File::create_new(&tool).unwrap();
+        let value = format!("{}\t/e another.exe", tool.display());
+        let ours = is_ours(&value, r"C:\apps\hypertask.exe");
+        std::fs::remove_file(&tool).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert!(!ours, "a live replacement must be left alone");
+        assert_eq!(target_path(&value), tool.to_str().unwrap());
+        assert_eq!(target_path(r"C:\Tools\app.exe.old.EXE"), r"C:\Tools\app.exe.old.EXE");
     }
 
     #[test]

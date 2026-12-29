@@ -427,6 +427,21 @@ pub fn search_online() -> &'static str {
 pub fn task_manager_settings() -> &'static str {
     t!("Task Manager and settings")
 }
+pub fn record_while_closed() -> &'static str {
+    t!("Keep recording usage when the window closes")
+}
+pub fn open_hypertask() -> &'static str {
+    t!("Open HyperTask")
+}
+pub fn quit() -> &'static str {
+    t!("Quit")
+}
+pub fn recording_tooltip() -> &'static str {
+    t!("HyperTask is recording usage history")
+}
+pub fn recording_unavailable() -> &'static str {
+    t!("Background recording is unavailable. HyperTask will stay open.")
+}
 pub fn search_engine() -> &'static str {
     t!("Search engine")
 }

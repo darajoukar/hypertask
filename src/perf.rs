@@ -398,13 +398,18 @@ fn decimated(values: &[f32], width: usize) -> (Vec<f32>, usize) {
     }
     let width = width.max(2);
     let bucket = values.len().div_ceil(width);
-    let mut out: Vec<f32> = values
-        .rchunks(bucket)
-        .map(|b| b.iter().copied().fold(f32::MIN, f32::max))
-        .collect();
-    out.reverse();
-    out[0] = values[0];
-    *out.last_mut().unwrap() = *values.last().unwrap();
+    let count = values.len().div_ceil(bucket);
+    let mut out = Vec::with_capacity(count);
+    out.push(values[0]);
+    // Keep the exact endpoints. The neighbouring buckets also cover the rest of each end bucket,
+    // or a spike one second ago disappears when the latest reading replaces its bucket's peak.
+    let mut start = 1;
+    for from_right in (1..count - 1).rev() {
+        let end = if from_right == 1 { values.len() - 1 } else { values.len() - from_right * bucket };
+        out.push(values[start..end].iter().copied().fold(f32::MIN, f32::max));
+        start = end;
+    }
+    out.push(values[values.len() - 1]);
     (out, bucket)
 }
 
@@ -861,6 +866,22 @@ mod tests {
         let p = padded(&hour, POINTS);
         assert_eq!(p.len(), POINTS);
         assert_eq!(p[0], (0, Some(10.0)));
+    }
+
+    #[test]
+    fn thinning_keeps_spikes_next_to_both_ends_of_a_focused_chart() {
+        for n in [PANEL_WIDTH_PX + 1, PANEL_WIDTH_PX * 2, RETAINED] {
+            let mut values = vec![0.0; n];
+            values[0] = 10.0;
+            values[n - 1] = 20.0;
+            values[1] = 80.0;
+            values[n - 2] = 99.0;
+            let (drawn, bucket) = decimated(&values, PANEL_WIDTH_PX);
+            assert_eq!(drawn.len(), n.div_ceil(bucket));
+            assert_eq!((drawn[0], drawn[drawn.len() - 1]), (10.0, 20.0));
+            assert_eq!(drawn[drawn.len() - 2], 99.0, "the peak one second ago at {n} samples");
+            assert_eq!(drawn[1], 80.0, "the peak beside the oldest point at {n} samples");
+        }
     }
 
     #[test]

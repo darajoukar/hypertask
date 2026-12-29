@@ -410,5 +410,10 @@ pub const EN: &[(&str, &str)] = &[
     ("DuckDuckGo", "DuckDuckGo"),
     ("Custom URL", "Custom URL"),
     ("Use an HTTP or HTTPS address with {query} once after the site name.", "Use an HTTP or HTTPS address with {query} once after the site name."),
+    ("Keep recording usage when the window closes", "Keep recording usage when the window closes"),
+    ("Open HyperTask", "Open HyperTask"),
+    ("Quit", "Quit"),
+    ("HyperTask is recording usage history", "HyperTask is recording usage history"),
+    ("Background recording is unavailable. HyperTask will stay open.", "Background recording is unavailable. HyperTask will stay open."),
     ("Copy command line", "Copy command line"),
 ];

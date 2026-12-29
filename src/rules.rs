@@ -101,6 +101,8 @@ pub fn parse(text: &str) -> Result<Vec<Rule>, toml::de::Error> {
         .rule
         .into_iter()
         .filter(|r| !r.name.trim().is_empty())
+        // A hand-edited name must use the same key as the menu and the collector, or editing it adds a second rule.
+        .map(|r| Rule { name: r.name.to_lowercase(), ..r })
         .collect())
 }
 
@@ -139,7 +141,8 @@ fn prune(rules: &mut Vec<Rule>, name: &str) {
 
 /// The rule for a program file name, if there is one.
 pub fn rule_for<'a>(rules: &'a [Rule], name: &str) -> Option<&'a Rule> {
-    rules.iter().find(|r| r.name.eq_ignore_ascii_case(name))
+    let name = name.to_lowercase();
+    rules.iter().find(|r| r.name == name)
 }
 
 /// Where rules live: the config folder `state.toml` uses, with `rules.toml` in it.
@@ -475,6 +478,27 @@ mod tests {
         assert_eq!(parse(&text).unwrap(), rules);
         assert!(parse("this is not [toml").is_err(), "a broken file reports an error, not an empty set");
         assert_eq!(parse("").unwrap(), Vec::<Rule>::new());
+    }
+
+    #[test]
+    fn editing_a_mixed_case_rule_keeps_the_other_setting_and_clears_the_last_one() {
+        let mut rules = parse("[[rule]]\nname = 'Example.EXE'\nefficiency = true\n").unwrap();
+        set_priority(&mut rules, "Example.exe", Some(PriorityRule::Idle));
+        assert_eq!(rules.len(), 1, "one rule per program: {rules:?}");
+        let mut rules = parse(&render(&rules)).unwrap();
+        set_efficiency(&mut rules, "example.EXE", false);
+        assert_eq!(rule_for(&rules, "EXAMPLE.exe").unwrap().priority, Some(PriorityRule::Idle));
+        set_priority(&mut rules, "Example.exe", None);
+        assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn the_menu_can_switch_off_a_rule_for_an_accented_program_name() {
+        let mut rules = Vec::new();
+        set_efficiency(&mut rules, "Éditeur.exe", true);
+        let current = rule_for(&rules, "Éditeur.exe").is_some_and(|r| r.efficiency);
+        set_efficiency(&mut rules, "Éditeur.exe", !current);
+        assert!(rules.is_empty());
     }
 
     #[test]

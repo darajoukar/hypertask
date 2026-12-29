@@ -263,7 +263,17 @@ pub fn set_start_type(name: &str, start: StartType) -> Result<(), ServiceError> 
 
 /// "netsvcs" from `C:\Windows\system32\svchost.exe -k netsvcs -p`.
 fn svchost_group(command: &str) -> Option<String> {
-    let mut parts = command.split_whitespace();
+    // Other services use -k for unrelated options (httpd.exe -k runservice). Keep their load order group.
+    let command = command.trim_start();
+    let (program, args) = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?,
+        None => command.split_once(char::is_whitespace)?,
+    };
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    if !name.eq_ignore_ascii_case("svchost.exe") && !name.eq_ignore_ascii_case("svchost") {
+        return None;
+    }
+    let mut parts = args.split_whitespace();
     parts.find(|p| p.eq_ignore_ascii_case("-k"))?;
     parts.next().map(str::to_string)
 }
@@ -322,6 +332,16 @@ mod tests {
         assert_eq!(svchost_group(r"C:\Windows\system32\svchost.exe -k netsvcs -p").as_deref(), Some("netsvcs"));
         assert_eq!(svchost_group(r"C:\Windows\System32\svchost.exe -K LocalService").as_deref(), Some("LocalService"));
         assert_eq!(svchost_group(r#""C:\Program Files\App\svc.exe" --run"#), None);
+    }
+
+    #[test]
+    fn only_svchost_uses_k_to_name_a_service_group() {
+        assert_eq!(svchost_group(r#""C:\Program Files\Apache\httpd.exe" -k runservice"#), None);
+        assert_eq!(svchost_group(r"C:\Tools\my-svchost.exe -k example"), None);
+        assert_eq!(svchost_group("wrapper.exe svchost.exe -k example"), None);
+        assert_eq!(svchost_group(r#""C:\Windows\System32\SVCHOST.EXE" -k netsvcs -p"#).as_deref(), Some("netsvcs"));
+        assert_eq!(svchost_group("svchost.exe -K LocalService").as_deref(), Some("LocalService"));
+        assert_eq!(svchost_group("svchost -k LocalService").as_deref(), Some("LocalService"));
     }
 
     #[test]

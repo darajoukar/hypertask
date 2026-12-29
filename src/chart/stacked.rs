@@ -1,6 +1,6 @@
 //! A stacked area chart: each band (the processor, the graphics, the memory…) drawn on top of the ones below it, so
 //! the outline is the total and each band's height is its share. Built as the sparkline is: the curves are laid out
-//! once per sample (or when the chart is resized) and kept; a frame only moves them sideways as the chart flows.
+//! once per sample or resize. The same horizontal placement applies to every band and its outline.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -118,13 +118,8 @@ fn paint(data: &Arc<Stacked>, colors: &[Hsla], outline: Hsla, drawing: &Drawing,
         *slot = build(data, size);
     }
     let Some(built) = slot.as_ref() else { return };
-    drawing.widest_step.set(drawing.widest_step.get().max(built.step));
-    let mut shift = drawing.slide.clamp(0.0, 1.0) * built.step;
-    if drawing.snap {
-        shift = shift.round();
-    }
-    let (dx, dy) = (f32::from(bounds.origin.x) + shift, f32::from(bounds.origin.y));
-    let pt = |(x, y): (f32, f32)| point(px(x + dx), px(y + dy));
+    let frame_x = drawing.horizontal(data.span, built.step);
+    let pt = |(x, y)| point(bounds.origin.x + px(frame_x(x)), bounds.origin.y + px(y));
     for (k, (points, segments)) in built.edges.iter().enumerate() {
         let (Some(&first), Some(&last)) = (points.first(), points.last()) else { continue };
         // the band: along its upper edge, down to the edge below it (or the bottom), back along that edge

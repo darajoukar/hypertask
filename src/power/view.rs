@@ -34,7 +34,7 @@ const FLOOR_W: f64 = 50.0;
 const HOUR_WIDTH_PX: usize = 1400;
 
 /// The Power panel's state, kept by the window and fed once per sample.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PowerPanel {
     pub now: Option<Breakdown>,
     /// Each group's watts, a point a sample, the last hour; and the totals.

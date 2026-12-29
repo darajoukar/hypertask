@@ -96,7 +96,8 @@ CPU and 120 MB.
   goes back to the name, so the arrow in the header always says how the rows are ordered. Every column sorts.
 - The Now strip above the table: CPU, memory, disk, network and GPU as five tiles, each with its figure, a line of what
   it means (the processor's speed, memory used of the total, ...), its last minute flowing behind the text and the top
-  of its scale in the corner. A click sorts the table by the tile's column (the disk by I/O); a second click, or the
+  of its scale in the corner. A click sorts the table by the tile's column (the disk by I/O). If that column was
+  hidden, it returns at the end with its saved width. A second click, or the
   arrow in the tile's corner, opens the device on the Performance tab. A tile with a load of 80 % or more for 3 s turns
   amber, with a dot beside the figure, and goes back under 77 %. The strip folds away (a spring, 160 ms) when fewer
   than ten table rows would fit under it. Until Settings has the choice, `HYPERTASK_NOW_STRIP=auto|always|hidden` picks
@@ -174,6 +175,12 @@ Healthy/Failing, temperature, percentage of rated endurance used and available s
 (SMART). NVMe health is read only behind Microsoft's `stornvme` miniport; SMART for SATA drives needs administrator
 rights and shows when HyperTask runs elevated.
 
+Closing the window exits HyperTask by default. To keep the last hour of CPU, memory, disk, network and GPU usage
+in memory, open **Task Manager and settings** in the title bar and turn on **Keep recording usage when the window closes**.
+While the window is closed, HyperTask samples those counters once a second and shows a tray icon. Click it or start
+HyperTask again to see the history. Right-click the icon for **Open HyperTask** and **Quit**. Quitting discards the
+in-memory history. Process details and the separate power log are collected only with the window open.
+
 Open the CPU panel and choose **Logical processors** to see the last minute of load on each processor. You can also
 right-click the CPU card and choose **Change graph to**. Each graph uses the same 0–100% scale and updates once a
 second. On hybrid CPUs, P marks performance cores, E efficiency cores and LP-E low-power efficiency cores. If Windows
@@ -209,6 +216,9 @@ HyperTask has no theme of its own. It reads rustyfiles' `settings.toml` (`theme`
 `backdrop`, `theme_folder`) and the theme folder's `theme.toml`, read-only, and follows changes within about 2 s.
 The Windows accent colour is used unless rustyfiles sets its own; a broken file keeps the previous look. Windows 10 has
 no Mica, so there the window is opaque.
+
+It follows one habit of the hand too: with "Hold the wheel to move the list" on in rustyfiles' Settings
+(`middle_drag_scroll`), the wheel held and moved scrolls HyperTask's tables and pages as well.
 
 rustyfiles starts the add-on with `--theme` (`system`, `light`, `dark` or `black`) and `--lang` (its language
 setting). `--theme` colours the first frame and stands in when `settings.toml` can't be found, as with a portable copy
@@ -341,8 +351,7 @@ new copy. **Remove** in the same dialog takes the shortcut out again.
 The texts are kept in rustyfiles' format, so its translation tools work on them: `t!("key")` in `src/text.rs`, the
 English in `src/i18n_en.rs`, every key with its FNV-1a id in `locales/_source.json`, and one `locales/<code>.json`
 (`{"<id>": "text"}`) per language. The keys are English for now; Turkish keys and the other languages are the
-maintainer's ([gelenmedya/rustyfiles#1156](https://github.com/gelenmedya/rustyfiles/issues/1156)). Russian
-(`ru-RU.json`) and Vietnamese (`vi-VN.json`) are there already.
+maintainer's ([gelenmedya/rustyfiles#1156](https://github.com/gelenmedya/rustyfiles/issues/1156)). Russian (`ru-RU.json`), Vietnamese (`vi-VN.json`) and Ukrainian (`uk-UA.json`) are available.
 
 ## Build from source
 

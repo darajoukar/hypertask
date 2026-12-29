@@ -1,7 +1,6 @@
 //! A chart's line and fill: the last minute as a smooth line with a fill fading downward. No axes. It is the chart of
 //! the sidebar cards and of the Performance panels, five or more always on screen, flowing at up to 60 frames a
-//! second, so what costs time is done once per sample: the curve is turned into triangles when a sample comes (or
-//! the chart is resized) and kept; a frame only moves the kept triangles sideways.
+//! second. The curve is laid out once per sample or resize. A frame only changes its horizontal placement.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -61,10 +60,8 @@ struct Built {
 }
 
 impl Built {
-    /// The line, or the area under it, at `(dx, dy)`; `None` when the builder refused the curve: that part is then not
-    /// drawn.
-    fn path(&self, area: bool, dx: f32, dy: f32) -> Option<Path> {
-        let pt = |(x, y): (f32, f32)| point(px(x + dx), px(y + dy));
+    /// The line or its fill, with the same placement for both.
+    fn path(&self, area: bool, pt: impl Fn((f32, f32)) -> Point<Pixels>) -> Option<Path> {
         let first = *self.points.first()?;
         let last = *self.points.last()?;
         let mut b = if area { PathBuilder::fill() } else { PathBuilder::stroke(px(1.5)) };
@@ -86,8 +83,8 @@ impl Built {
 }
 
 /// Fills its parent. The newest point sits at the right edge once settled, so a history shorter than a minute grows
-/// in from the right. `drawing.slide` is the share of a step the line has still to move left: the line is drawn that
-/// far to the right of its settled place, and what leaves the chart is clipped.
+/// in from the right. `drawing.slide` is the share of a step the line has still to move, with the oldest visible
+/// point held in place while a focused chart grows.
 pub fn sparkline(series: Arc<Series>, color: Hsla, drawing: Drawing, cache: PathCache, shape: Shape) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -145,16 +142,10 @@ fn paint(
         *slot = build(series, size);
     }
     let Some(built) = slot.as_ref() else { return };
-    drawing.widest_step.set(drawing.widest_step.get().max(built.step));
-
-    let mut shift = drawing.slide.clamp(0.0, 1.0) * built.step;
-    if drawing.snap {
-        shift = shift.round();
-    }
-    let dx = f32::from(bounds.origin.x) + shift;
-    let dy = f32::from(bounds.origin.y);
+    let frame_x = drawing.horizontal(series.span, built.step);
+    let pt = |(x, y)| point(bounds.origin.x + px(frame_x(x)), bounds.origin.y + px(y));
     if shape.fill > 0.0
-        && let Some(area) = built.path(true, dx, dy)
+        && let Some(area) = built.path(true, pt)
     {
         let fade = linear_gradient(
             180.,
@@ -163,7 +154,7 @@ fn paint(
         );
         window.paint_path(area, fade);
     }
-    if let Some(line) = built.path(false, dx, dy) {
+    if let Some(line) = built.path(false, pt) {
         // a line that fades in from the left is a horizontal gradient over the line's own bounds, which are the
         // chart's width once its history is a full one
         let paint: Background = match shape.fade_in {
@@ -220,6 +211,27 @@ fn build(series: &Arc<Series>, (w, full_h): (f32, f32)) -> Option<Built> {
 #[cfg(test)]
 mod tests {
     use super::point_x;
+
+    #[test]
+    fn a_growing_timeline_keeps_each_old_point_in_place_when_a_sample_arrives() {
+        let at = |i, samples, slide| {
+            let span = crate::perf::focused_span(samples);
+            let drawing = super::Drawing { slide, snap: false, widest_step: Default::default() };
+            let x = point_x(i, samples, 600.0, span, 1, 0.0);
+            drawing.horizontal(span, 600.0 / (span - 1) as f32)(x)
+        };
+        // The first expansion after a minute, then a later one. The extra point covers the left edge.
+        for n in [62, 301] {
+            for i in 0..n - 1 {
+                let before = at(i, n - 1, 0.0);
+                let after = at(i, n, 1.0);
+                assert!((before - after).abs() < 0.001, "sample {i} jumped from {before} to {after}");
+            }
+            let middle = n / 2;
+            assert!(at(middle, n, 1.0) > at(middle, n, 0.5));
+            assert!(at(middle, n, 0.5) > at(middle, n, 0.0));
+        }
+    }
 
     #[test]
     fn a_thinned_hour_lands_on_both_edges() {

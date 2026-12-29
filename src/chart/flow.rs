@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::collector::INTERVAL;
+use crate::history::{POINTS, RETAINED};
 
 /// How often a chart is drawn while it flows (Settings > Refresh and Animations).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +137,27 @@ pub struct Drawing {
     pub widest_step: Rc<Cell<f32>>,
 }
 
+impl Drawing {
+    /// Map the chart's cached x coordinates to the current frame.
+    pub fn horizontal(&self, span: usize, step: f32) -> impl Fn(f32) -> f32 {
+        self.widest_step.set(self.widest_step.get().max(step));
+        let mut shift = self.slide.clamp(0.0, 1.0) * step;
+        if self.snap {
+            shift = shift.round();
+        }
+        // A focused chart grows one second wider per sample between its first minute and the full history
+        // (one extra point covers the left edge). Start at the previous scale and ease into the new one
+        // on the same clock as the line, or the oldest points jump right every second (89).
+        let (scale, offset) = if span > POINTS && span < RETAINED - 1 && shift > 0.0 {
+            let width = step * (span - 1) as f32;
+            (width / (width - shift), 0.0)
+        } else {
+            (1.0, shift)
+        };
+        move |x| x * scale + offset
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +171,19 @@ mod tests {
         f.arrive(base);
         f.arrive(base); // the second sample: a full step to flow
         f
+    }
+
+    #[test]
+    fn fixed_timelines_still_scroll_and_snap_and_a_settled_chart_stays_put() {
+        let mut d = Drawing { slide: 0.75, snap: false, widest_step: Default::default() };
+        for span in [POINTS, RETAINED - 1] {
+            assert_eq!(d.horizontal(span, 5.0)(10.0), 13.75);
+        }
+        d.snap = true;
+        assert_eq!(d.horizontal(POINTS, 5.0)(10.0), 14.0);
+        d.slide = 0.0;
+        assert_eq!(d.horizontal(90, 10.0)(123.0), 123.0);
+        assert_eq!(d.widest_step.get(), 10.0);
     }
 
     #[test]

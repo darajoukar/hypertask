@@ -243,13 +243,8 @@ pub fn fuzzy(q: &[char], text: &str) -> Option<i32> {
     if t == q {
         return Some(1000);
     }
-    if let Some(at) = find(&t, q) {
-        let word_start = at == 0 || !t[at - 1].is_alphanumeric();
-        return Some(match (at, word_start) {
-            (0, _) => 800 - slack,
-            (_, true) => 600 - slack - (at.min(50) as i32),
-            _ => 400 - slack - (at.min(50) as i32),
-        });
+    if let Some(score) = run_score(&t, q) {
+        return Some(score - slack);
     }
     // letters in order: each gap costs, each letter that starts a word or follows its predecessor earns
     let mut score = 100;
@@ -271,8 +266,23 @@ pub fn fuzzy(q: &[char], text: &str) -> Option<i32> {
     Some(score.clamp(1, 299))
 }
 
-fn find(t: &[char], q: &[char]) -> Option<usize> {
-    t.windows(q.len()).position(|w| w == q)
+fn run_score(t: &[char], q: &[char]) -> Option<i32> {
+    // The "in" inside Windows must not hide the stronger match at the start of Installer.
+    let mut inside = None;
+    for (at, run) in t.windows(q.len()).enumerate() {
+        if run != q {
+            continue;
+        }
+        if at == 0 {
+            return Some(800);
+        }
+        let penalty = at.min(50) as i32;
+        if !t[at - 1].is_alphanumeric() {
+            return Some(600 - penalty);
+        }
+        inside.get_or_insert(400 - penalty);
+    }
+    inside
 }
 
 #[cfg(test)]
@@ -362,6 +372,23 @@ mod tests {
     #[test]
     fn a_shorter_text_is_a_closer_match() {
         assert!(fuzzy(&q("cmd"), "cmd.exe") > fuzzy(&q("cmd"), "cmdkey.exe"));
+    }
+
+    #[test]
+    fn a_word_start_still_counts_when_the_letters_also_occur_inside_an_earlier_word() {
+        let services = [
+            ("AudioSrv", "Windows Audio"),
+            ("W32Time", "Windows Time"),
+            ("WSearch", "Windows Search"),
+            ("SDRSVC", "Windows Backup"),
+            ("wuauserv", "Windows Update"),
+            ("Spooler", "Print Spooler"),
+            ("msiserver", "Windows Installer"),
+        ]
+        .map(|(name, display)| ServiceInfo { name: name.into(), display: display.into(), state: State::Running });
+        let idx = Index::build(&[], None, &services);
+        let hits = titles(&idx.search("in"));
+        assert_eq!(hits[0], "Windows Installer", "{hits:?}");
     }
 
     #[test]

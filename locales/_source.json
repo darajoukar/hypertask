@@ -2448,6 +2448,36 @@
   "en": "Use an HTTP or HTTPS address with {query} once after the site name."
  },
  {
+  "id": "f7392de2",
+  "key": "Keep recording usage when the window closes",
+  "tr": "Keep recording usage when the window closes",
+  "en": "Keep recording usage when the window closes"
+ },
+ {
+  "id": "be24ceee",
+  "key": "Open HyperTask",
+  "tr": "Open HyperTask",
+  "en": "Open HyperTask"
+ },
+ {
+  "id": "c7b3d356",
+  "key": "Quit",
+  "tr": "Quit",
+  "en": "Quit"
+ },
+ {
+  "id": "aed31bbc",
+  "key": "HyperTask is recording usage history",
+  "tr": "HyperTask is recording usage history",
+  "en": "HyperTask is recording usage history"
+ },
+ {
+  "id": "1dd07c7e",
+  "key": "Background recording is unavailable. HyperTask will stay open.",
+  "tr": "Background recording is unavailable. HyperTask will stay open.",
+  "en": "Background recording is unavailable. HyperTask will stay open."
+ },
+ {
   "id": "a6b0af1d",
   "key": "Copy command line",
   "tr": "Copy command line",

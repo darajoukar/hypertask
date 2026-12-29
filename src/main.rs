@@ -36,6 +36,7 @@ mod shortcut;
 mod procs;
 mod rail;
 mod registry;
+mod recording;
 mod snapshot;
 mod state;
 mod statusbar;
@@ -43,7 +44,8 @@ mod text;
 mod win;
 
 use futures::StreamExt as _;
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{TitleBar, WindowExt as _};
 use gpui_kit::*;
 
 fn main() {
@@ -90,66 +92,100 @@ fn main() {
             perf::bind_keys(cx);
             // after the kit's own bindings: inside the palette's field its keys win the tie
             palette::bind_keys(cx);
-            cx.on_window_closed(|cx, _| {
-                // a trace session outlives its process unless it is stopped
-                win::netetw::stop();
-                cx.quit();
+            // Closing the last window usually ends the process. With recording enabled the tray owns
+            // that decision until we open a fresh window or the user chooses Quit (48).
+            cx.set_quit_mode(QuitMode::Explicit);
+            let (tx, mut closed) = futures::channel::mpsc::unbounded();
+            cx.on_window_closed(move |_, id| {
+                let _ = tx.unbounded_send(id);
             })
             .detach();
 
-            // the window where it was last time, if that place is still on a screen
-            let saved = state::load();
-            let screens: Vec<state::Rect> = cx
-                .displays()
-                .iter()
-                .map(|d| {
-                    let b = d.bounds();
-                    state::Rect {
-                        x: f32::from(b.origin.x),
-                        y: f32::from(b.origin.y),
-                        w: f32::from(b.size.width),
-                        h: f32::from(b.size.height),
-                    }
-                })
-                .collect();
-            let place = saved.window.and_then(|w| state::fit(&w, &screens).map(|rect| (rect, w.maximized)));
-            let centered = Bounds::centered(None, size(px(state::DEFAULT_WIDTH), px(state::DEFAULT_HEIGHT)), cx);
-            let window_bounds = match place {
-                Some((r, maximized)) => {
-                    let b = Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
-                    if maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }
-                }
-                None => WindowBounds::Windowed(centered),
-            };
-            // gpui-kit's title bar draws the caption itself (in the palette's colours) and moves the window
-            let base = TitleBar::window_options();
-            let options = WindowOptions {
-                window_bounds: Some(window_bounds),
-                window_min_size: Some(size(px(state::MIN_WIDTH), px(state::MIN_HEIGHT))),
-                titlebar: base.titlebar.map(|t| TitlebarOptions {
-                    title: Some(text::app_name().into()),
-                    ..t
-                }),
-                ..base
-            };
-            // the window opens on rf-gpui's own time (a task); once it is there, the program comes forward
-            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| app::TaskManager::new(theme, saved, window, cx))
-            });
+            let mut saved = state::load();
             cx.spawn(async move |cx| {
-                let (window, _) = opening.await.expect("open the main window");
-                cx.update(|cx| cx.activate(true));
-                // a later start (the Dock again, a second shortcut) brings this window forward, restoring it if
-                // minimized
-                if let Some(mut shows) = shows {
-                    while shows.next().await.is_some() {
+                // If the single-instance pipe goes away, the tray still works.
+                let mut shows = futures::stream::iter(shows).flatten().chain(futures::stream::pending()).fuse();
+                let mut histories = history::Histories::default();
+                let mut unavailable = false;
+                loop {
+                    let opening = cx.update(|cx| {
+                        gpui_kit::open_window(window_options(&saved, cx), cx, move |window, cx| {
+                            cx.new(|cx| app::TaskManager::new(theme, saved, histories, window, cx))
+                        })
+                    });
+                    let (window, view) = opening.await.expect("open the main window");
+                    cx.update(|cx| cx.activate(true));
+                    if unavailable {
                         let _ = window.update(cx, |_, window, cx| {
-                            window.activate_window();
-                            cx.activate(true);
+                            window.push_notification(Notification::warning(text::recording_unavailable()), cx);
                         });
                     }
+                    loop {
+                        futures::select_biased! {
+                            id = closed.next() => if id == Some(window.window_id()) { break },
+                            _ = shows.next() => {
+                                let _ = window.update(cx, |_, window, cx| {
+                                    window.activate_window();
+                                    cx.activate(true);
+                                });
+                            }
+                        }
+                    }
+                    let recording = view.update(cx, |view, _| view.take_recording());
+                    drop(view);
+                    // Stop the foreground network trace before another collector can start one.
+                    let _ = blocking::run("hypertask-stop-trace", win::netetw::stop).await;
+                    let Some(session) = recording else { break };
+                    (saved, histories) = session;
+                    match recording::while_closed(&mut histories, &mut shows).await {
+                        recording::Next::Quit => break,
+                        recording::Next::Open => unavailable = false,
+                        recording::Next::Unavailable => {
+                            // Never leave a recorder running with no way to reach it.
+                            saved.record_while_closed = false;
+                            unavailable = true;
+                        }
+                    }
                 }
+                cx.update(|cx| cx.quit());
             })
             .detach();
         });
+}
+
+fn window_options(saved: &state::State, cx: &App) -> WindowOptions {
+    // the window where it was last time, if that place is still on a screen
+    let screens: Vec<state::Rect> = cx
+        .displays()
+        .iter()
+        .map(|d| {
+            let b = d.bounds();
+            state::Rect {
+                x: f32::from(b.origin.x),
+                y: f32::from(b.origin.y),
+                w: f32::from(b.size.width),
+                h: f32::from(b.size.height),
+            }
+        })
+        .collect();
+    let place = saved.window.and_then(|w| state::fit(&w, &screens).map(|rect| (rect, w.maximized)));
+    let centered = Bounds::centered(None, size(px(state::DEFAULT_WIDTH), px(state::DEFAULT_HEIGHT)), cx);
+    let window_bounds = match place {
+        Some((r, maximized)) => {
+            let b = Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
+            if maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }
+        }
+        None => WindowBounds::Windowed(centered),
+    };
+    // gpui-kit's title bar draws the caption itself (in the palette's colours) and moves the window
+    let base = TitleBar::window_options();
+    WindowOptions {
+        window_bounds: Some(window_bounds),
+        window_min_size: Some(size(px(state::MIN_WIDTH), px(state::MIN_HEIGHT))),
+        titlebar: base.titlebar.map(|t| TitlebarOptions {
+            title: Some(text::app_name().into()),
+            ..t
+        }),
+        ..base
+    }
 }

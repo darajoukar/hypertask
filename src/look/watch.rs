@@ -127,7 +127,8 @@ pub fn watch(theme_arg: Option<ThemePref>) -> mpsc::Receiver<Sources> {
             let mut settings = Cached::new();
             let mut theme = Cached::new();
             let mut prev: Option<Sources> = None;
-            loop {
+            // Stop polling when the window closes, even if the theme never changes (48).
+            while !tx.is_closed() {
                 let base = prev.clone().unwrap_or_default();
                 let settings_path = dir.as_ref().map(|d| d.join("settings.toml"));
                 let rf = match settings.get(settings_path.as_deref(), parse_settings) {

@@ -290,7 +290,8 @@ impl ProcessesView {
             copy_pending: None,
             born: Instant::now(),
             check_armed: false,
-            rules: crate::rules::loaded(),
+            // A window reopened from the tray must keep edits made since the initial load (48).
+            rules: crate::rules::saved().unwrap_or_else(crate::rules::loaded),
             rules_broken: crate::rules::broken().map(str::to_owned),
             _subs: subs,
         }
@@ -344,8 +345,6 @@ impl ProcessesView {
     /// The command palette chose a process: it is selected in the list, with the search cleared and its group opened.
     /// False when it has ended since.
     pub fn reveal_process(&mut self, key: ProcKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // setting the text from the code sends no change event: the table's filter is cleared by `reveal`
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
         let found = self.table.update(cx, |t, cx| {
             let found = t.delegate_mut().reveal(key);
             if found {
@@ -357,6 +356,10 @@ impl ProcessesView {
             cx.notify();
             found
         });
+        // Setting the text sends no change event. If the process ended, reveal kept the filter, so keep it visible.
+        if self.table.read(cx).delegate().view.filter.is_empty() {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.focus_table(window, cx);
         cx.notify();
         found
@@ -531,7 +534,7 @@ impl ProcessesView {
     /// The Now strip's tile asked for this sort. The header's arrow is part of the table's own columns, so they are
     /// read again.
     pub fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
-        self.update_table_as(Cause::Sort, cx, move |d| d.view.sort = sort);
+        self.update_table_as(Cause::Sort, cx, move |d| d.sort_from_tile(sort));
         self.table.update(cx, |t, cx| t.refresh(cx));
     }
 
